@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Claude Session Picker — by vairag-dev  (Linux / macOS / Windows)
+
+A startup menu for Claude Code: browse sessions from every project, resume one,
+start a new one (here or in a project folder), or delete sessions to the Trash.
+
+Interactive full-screen UI with arrow keys; falls back to a simple numbered prompt
+when not attached to a terminal (or with --simple / CLAUDE_PICKER_SIMPLE=1).
+"""
+import codecs, glob, json, os, shutil, subprocess, sys, time
+
+VERSION = "1.1.0"
+BRAND = "vairag-dev"
+APP = "Claude Session Picker"
+
+HOME = os.path.expanduser("~")
+CLAUDE_DIR = os.path.join(HOME, ".claude")
+PROJ = os.path.join(CLAUDE_DIR, "projects")
+WINDOWS = os.name == "nt"
+MAC = sys.platform == "darwin"
+
+if WINDOWS:
+    os.system("")  # enable ANSI / VT processing in the Windows console
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+# ---------------------------------------------------------------- colours
+if os.environ.get("NO_COLOR"):
+    R = B = DIM = ACC = ACCB = MUTED = GRN = RED = SELBG = FGR = ""
+else:
+    R = "\033[0m"            # full reset
+    B = "\033[1m"
+    DIM = "\033[2m"
+    ACC = "\033[38;5;209m"   # brand orange
+    ACCB = "\033[1;38;5;209m"
+    MUTED = "\033[38;5;245m"
+    GRN = "\033[38;5;114m"
+    RED = "\033[38;5;203m"
+    SELBG = "\033[48;5;237m"
+    FGR = "\033[22;39m"      # reset fg + bold, keep background
+
+
+# ---------------------------------------------------------------- sessions
+def session_info(path):
+    title = first_prompt = cwd = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"ai-title"' in line or '"custom-title"' in line:
+                    try:
+                        d = json.loads(line)
+                        title = d.get("customTitle") or d.get("aiTitle") or title
+                    except ValueError:
+                        pass
+                elif (cwd is None or first_prompt is None) and '"cwd"' in line:
+                    try:
+                        d = json.loads(line)
+                        cwd = cwd or d.get("cwd")
+                        if d.get("type") == "user" and first_prompt is None:
+                            c = d.get("message", {}).get("content")
+                            if isinstance(c, str) and not c.startswith("<"):
+                                first_prompt = c
+                    except ValueError:
+                        pass
+    except OSError:
+        return None
+    if not cwd:
+        return None
+    first = " ".join((first_prompt or "").split())
+    return {"id": os.path.basename(path)[:-6], "title": title or first[:60] or "(untitled)",
+            "first": first, "cwd": cwd, "path": path, "mtime": os.path.getmtime(path)}
+
+
+def load_sessions(limit=300):
+    files = glob.glob(os.path.join(PROJ, "*", "*.jsonl"))
+    sessions = [s for s in map(session_info, files) if s]
+    sessions.sort(key=lambda s: s["mtime"], reverse=True)
+    return sessions[:limit]
+
+
+def ago(t):
+    s = time.time() - t
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit} ago"
+    return "just now"
+
+
+def short(path):
+    return "~" + path[len(HOME):] if path.startswith(HOME) else path
+
+
+def fit(s, n):
+    s = " ".join(str(s).split())
+    if n <= 0:
+        return ""
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def pad(s, n):
+    s = fit(s, n)
+    return s + " " * (n - len(s))
+
+
+# ---------------------------------------------------------------- trash
+def trash(path):
+    """Move to Trash / Recycle Bin; fall back to permanent delete."""
+    if not os.path.exists(path):
+        return
+    ok = False
+    try:
+        if WINDOWS:
+            kind = "DeleteDirectory" if os.path.isdir(path) else "DeleteFile"
+            ps = ("Add-Type -AssemblyName Microsoft.VisualBasic; "
+                  f"[Microsoft.VisualBasic.FileIO.FileSystem]::{kind}($env:CP_TARGET,"
+                  "'OnlyErrorDialogs','SendToRecycleBin')")
+            ok = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                                env={**os.environ, "CP_TARGET": path},
+                                capture_output=True).returncode == 0
+        elif MAC:
+            script = ('on run argv\ntell application "Finder" to delete '
+                      '(POSIX file (item 1 of argv) as alias)\nend run')
+            ok = subprocess.run(["osascript", "-e", script, path],
+                                capture_output=True).returncode == 0
+        elif shutil.which("gio"):
+            ok = subprocess.run(["gio", "trash", path], capture_output=True).returncode == 0
+    except OSError:
+        ok = False
+    if not ok and os.path.exists(path):
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            os.remove(path)
+
+
+def trash_session(s):
+    trash(s["path"])                                    # conversation log
+    trash(s["path"][:-6])                               # subagent / tool data dir
+    trash(os.path.join(CLAUDE_DIR, "file-history", s["id"]))
+    trash(os.path.join(CLAUDE_DIR, "session-env", s["id"]))
+
+
+# ---------------------------------------------------------------- launch
+def find_claude():
+    exe = shutil.which("claude")
+    if not exe:
+        for cand in (os.path.join(HOME, ".local", "bin", "claude"),
+                     os.path.join(HOME, ".local", "bin", "claude.exe")):
+            if os.path.isfile(cand):
+                return cand
+    return exe
+
+
+def run_claude(cwd, args):
+    exe = find_claude()
+    if not exe:
+        print(f"{RED}  Claude Code is not installed / not on PATH.{R}")
+        sys.exit(1)
+    cwd = cwd if os.path.isdir(cwd) else HOME
+    if WINDOWS:
+        sys.exit(subprocess.run([exe, *args], cwd=cwd).returncode)
+    os.chdir(cwd)
+    os.execv(exe, [exe, *args])
+
+
+def project_dirs():
+    dirs = sorted(d for d in glob.glob(os.path.join(HOME, "*", ""))
+                  if os.path.isdir(os.path.join(d, ".git")) or os.path.exists(os.path.join(d, "package.json")))
+    return dirs or sorted(glob.glob(os.path.join(HOME, "*", "")))
+
+
+# ================================================================ full-screen UI
+class Terminal:
+    """Raw single-key input + alternate screen, for POSIX and Windows."""
+
+    def __enter__(self):
+        if WINDOWS:
+            import msvcrt
+            self.msvcrt = msvcrt
+        else:
+            import termios, tty
+            self.termios = termios
+            self.fd = sys.stdin.fileno()
+            self.saved = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+            self.decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+        sys.stdout.write("\033[?1049h\033[?25l")
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        if not WINDOWS:
+            self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
+
+    def key(self):
+        if WINDOWS:
+            ch = self.msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn",
+                        "G": "home", "O": "end", "S": "delete"}.get(self.msvcrt.getwch(), "")
+            if ch == "\x03":
+                raise KeyboardInterrupt
+        else:
+            import select
+            b = os.read(self.fd, 1)
+            if b == b"\x1b":
+                if not select.select([self.fd], [], [], 0.04)[0]:
+                    return "esc"
+                seq = os.read(self.fd, 8).decode("ascii", "ignore")
+                return {"[A": "up", "OA": "up", "[B": "down", "OB": "down",
+                        "[5~": "pgup", "[6~": "pgdn", "[H": "home", "OH": "home", "[1~": "home",
+                        "[F": "end", "OF": "end", "[4~": "end", "[3~": "delete"}.get(seq, "")
+            ch = self.decoder.decode(b)
+            if not ch:
+                return ""
+        return {"\r": "enter", "\n": "enter", "\x1b": "esc", "\x7f": "backspace",
+                "\x08": "backspace", " ": "space", "\t": "tab"}.get(ch, ch)
+
+
+def term_size():
+    c, r = shutil.get_terminal_size((100, 30))
+    return max(50, min(c, 140)), max(14, r)
+
+
+def header(W):
+    inner = W - 2
+    title = f" ◆ {APP}"
+    brand = f"by {BRAND} "
+    gap = inner - len(title) - len(brand)
+    mid = f"{ACC}│{R}{ACCB}{title}{R}"
+    if gap >= 1:
+        mid += " " * gap + f"{MUTED}by {R}{B}{BRAND}{R} "
+    else:
+        mid += " " * max(0, inner - len(title))
+    return [f"{ACC}╭{'─' * inner}╮{R}", mid + f"{ACC}│{R}", f"{ACC}╰{'─' * inner}╯{R}"]
+
+
+def paint(lines):
+    out = "\033[H" + "\033[K\r\n".join(lines) + "\033[K\033[J"
+    sys.stdout.write(out)
+    sys.stdout.flush()
+
+
+def key_help(W, items):
+    """Lay out [(key, label), ...] over as few lines as fit."""
+    lines, cur, cur_len = [], "  ", 2
+    for k, label in items:
+        plain = f"{k} {label}   "
+        if cur_len + len(plain) > W and cur.strip():
+            lines.append(cur)
+            cur, cur_len = "  ", 2
+        cur += f"{ACCB}{k}{R} {MUTED}{label}{R}   "
+        cur_len += len(plain)
+    lines.append(cur)
+    return lines
+
+
+class ListState:
+    def __init__(self):
+        self.sel = 0
+        self.top = 0
+
+    def clamp(self, n, height):
+        self.sel = max(0, min(self.sel, n - 1)) if n else 0
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + height:
+            self.top = self.sel - height + 1
+        self.top = max(0, min(self.top, max(0, n - height)))
+
+    def move(self, k, n, height):
+        if k in ("up", "k"):
+            self.sel -= 1
+        elif k in ("down", "j"):
+            self.sel += 1
+        elif k == "pgup":
+            self.sel -= height
+        elif k == "pgdn":
+            self.sel += height
+        elif k in ("home", "g"):
+            self.sel = 0
+        elif k in ("end", "G"):
+            self.sel = n - 1
+        else:
+            return False
+        return True
+
+
+def sessions_screen(term):
+    sessions = load_sessions()
+    st = ListState()
+    query, mode, msg, jump = "", "normal", "", ""
+    marked = set()
+
+    while True:
+        W, H = term_size()
+        q = query.lower()
+        view = [s for s in sessions if q in (s["title"] + " " + s["cwd"] + " " + s["first"]).lower()] if q else sessions
+        helps = [("↑↓", "move"), ("⏎", "open"), ("/", "search"), ("space", "mark"), ("d", "delete"),
+                 ("n", "new here"), ("p", "new in project"), ("r", "claude resume"), ("q", "quit")]
+        help_lines = key_help(W, helps)
+        list_h = max(3, H - 3 - 3 - 3 - len(help_lines))
+        st.clamp(len(view), list_h)
+
+        lines = header(W)
+        count = f"{len(view)} of {len(sessions)}" if q else f"{len(sessions)} total"
+        left = "  Sessions"
+        if mode == "search" or q:
+            left += f"   {ACC}/{R} {B}{query}{R}{ACC}{'▏' if mode == 'search' else ''}{R}"
+            left_len = len("  Sessions") + 5 + len(query)
+        else:
+            left_len = len(left)
+        right = f"{count}  " + (f"{len(marked)} marked  " if marked else "")
+        lines.append(f"{B}{left}{R}" + " " * max(1, W - left_len - len(right)) + f"{MUTED}{right}{R}")
+        lines.append("")
+
+        locw = min(30, max(12, W // 4))
+        agew = 8
+        titlew = W - 6 - locw - agew - 4
+        if not view:
+            msg_empty = "No sessions match your search." if q else "No saved sessions yet — press n to start one."
+            lines.append(f"    {MUTED}{msg_empty}{R}")
+            lines += [""] * (list_h - 1)
+        else:
+            for i in range(st.top, st.top + list_h):
+                if i >= len(view):
+                    lines.append("")
+                    continue
+                s = view[i]
+                dot = "●" if s["id"] in marked else " "
+                body = (f"{pad(s['title'], titlew)}  {pad(short(s['cwd']), locw)}  "
+                        f"{s and ago(s['mtime']).rjust(agew)}")
+                if i == st.sel:
+                    lines.append(f"{SELBG}{ACCB} ❯ {FGR}{RED}{dot}{FGR} {B}{body[:titlew]}{FGR}"
+                                 f"{MUTED}{body[titlew:]}{FGR}  {R}")
+                else:
+                    lines.append(f"   {RED}{dot}{R} {body[:titlew]}{MUTED}{body[titlew:]}{R}")
+
+        # scroll hint + detail line
+        more = ""
+        if len(view) > list_h:
+            more = f"{MUTED}  {st.top + 1}–{min(len(view), st.top + list_h)} of {len(view)}{R}"
+        lines.append(more)
+        lines.append(f"{ACC}{'─' * W}{R}")
+        if view:
+            s = view[st.sel]
+            detail = f"  {MUTED}{fit(short(s['cwd']), W // 2)}  ·  {time.strftime('%Y-%m-%d %H:%M', time.localtime(s['mtime']))}{R}"
+            if s["first"]:
+                rest = W - len(fit(short(s['cwd']), W // 2)) - 26
+                detail += f"  {DIM}“{fit(s['first'], rest)}”{R}"
+            lines.append(detail)
+        else:
+            lines.append("")
+
+        if mode == "confirm":
+            targets = [s for s in sessions if s["id"] in marked] or ([view[st.sel]] if view else [])
+            what = f"“{fit(targets[0]['title'], 40)}”" if len(targets) == 1 else f"{len(targets)} sessions"
+            lines.append(f"  {RED}{B}Move {what} to Trash?{R}  {ACCB}y{R} {MUTED}yes{R}   {ACCB}n{R} {MUTED}cancel{R}")
+            lines += [""] * (len(help_lines) - 1)
+        else:
+            lines.append(msg) if msg else None
+            lines += help_lines if not msg else help_lines[: max(0, len(help_lines) - 1)]
+        paint(lines)
+
+        k = term.key()
+        msg = ""
+
+        if mode == "search":
+            if k in ("enter", "tab", "down", "up"):
+                mode = "normal"
+                if k in ("down", "up"):
+                    st.move(k, len(view), list_h)
+            elif k == "esc":
+                mode, query = "normal", ""
+            elif k == "backspace":
+                query = query[:-1]
+            elif k == "space":
+                query += " "
+            elif len(k) == 1 and k.isprintable():
+                query += k
+                st.sel = st.top = 0
+            continue
+
+        if mode == "confirm":
+            if k in ("y", "Y"):
+                targets = [s for s in sessions if s["id"] in marked] or ([view[st.sel]] if view else [])
+                for s in targets:
+                    trash_session(s)
+                marked.clear()
+                sessions = load_sessions()
+                msg = f"  {GRN}✓ Moved {len(targets)} session(s) to Trash{R}"
+            else:
+                msg = f"  {MUTED}Cancelled.{R}"
+            mode = "normal"
+            continue
+
+        if k.isdigit():
+            jump += k
+            if int(jump) <= len(view) and int(jump) > 0:
+                st.sel = int(jump) - 1
+            else:
+                jump = k if k != "0" else ""
+                if jump:
+                    st.sel = int(jump) - 1
+            continue
+        jump = ""
+
+        if st.move(k, len(view), list_h):
+            continue
+        if k == "enter" and view:
+            s = view[st.sel]
+            return ("resume", s["cwd"], s["id"])
+        if k == "/":
+            mode = "search"
+        elif k == "space" and view:
+            sid = view[st.sel]["id"]
+            marked.symmetric_difference_update({sid})
+            st.sel += 1
+        elif k in ("d", "delete") and (view or marked):
+            mode = "confirm"
+        elif k == "n":
+            return ("new", os.getcwd(), None)
+        elif k == "p":
+            d = folder_screen(term)
+            if d:
+                return ("new", d, None)
+        elif k == "r":
+            return ("claude-resume", os.getcwd(), None)
+        elif k == "esc" and (query or marked):
+            query = ""
+            marked.clear()
+        elif k in ("q", "esc"):
+            return ("quit", None, None)
+
+
+def folder_screen(term):
+    dirs = [HOME + os.sep] + project_dirs()
+    st = ListState()
+    while True:
+        W, H = term_size()
+        help_lines = key_help(W, [("↑↓", "move"), ("⏎", "start new session here"), ("esc", "back")])
+        list_h = max(3, H - 3 - 3 - 2 - len(help_lines))
+        st.clamp(len(dirs), list_h)
+        lines = header(W) + [f"{B}  New session in…{R}", ""]
+        for i in range(st.top, st.top + list_h):
+            if i >= len(dirs):
+                lines.append("")
+                continue
+            d = dirs[i]
+            label = "~  (home folder)" if i == 0 else short(d.rstrip("/\\"))
+            kind = ""
+            if os.path.isdir(os.path.join(d, ".git")):
+                kind = "git"
+            elif os.path.exists(os.path.join(d, "package.json")):
+                kind = "node"
+            body = pad(label, W - 14) + kind.rjust(5)
+            if i == st.sel:
+                lines.append(f"{SELBG}{ACCB} ❯ {FGR}  {B}{body}{FGR}    {R}")
+            else:
+                lines.append(f"     {body[:-5]}{MUTED}{body[-5:]}{R}")
+        lines.append("")
+        lines.append(f"{ACC}{'─' * W}{R}")
+        lines += help_lines
+        paint(lines)
+        k = term.key()
+        if st.move(k, len(dirs), list_h):
+            continue
+        if k == "enter":
+            return dirs[st.sel]
+        if k in ("esc", "q", "backspace"):
+            return None
+
+
+def interactive():
+    try:
+        with Terminal() as term:
+            action, cwd, sid = sessions_screen(term)
+    except KeyboardInterrupt:
+        return
+    if action == "resume":
+        run_claude(cwd, ["--resume", sid])
+    elif action == "new":
+        run_claude(cwd, [])
+    elif action == "claude-resume":
+        run_claude(cwd, ["--resume"])
+
+
+# ================================================================ simple fallback
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return None
+
+
+def simple():
+    while True:
+        sessions = load_sessions(30)
+        print(f"\n{ACCB}  ◆ {APP}{R}  {MUTED}by{R} {B}{BRAND}{R}\n")
+        if not sessions:
+            print(f"  {MUTED}(no saved sessions){R}")
+        for i, s in enumerate(sessions, 1):
+            print(f"  {ACCB}{i:>2}{R}  {pad(s['title'], 48)}  {MUTED}{pad(short(s['cwd']), 26)} {ago(s['mtime'])}{R}")
+        print(f"\n   {ACCB}n{R} new here   {ACCB}p{R} new in project   {ACCB}d{R} delete   "
+              f"{ACCB}r{R} claude resume   {ACCB}q{R} quit\n")
+        ch = ask("  Select [1]: ")
+        if ch is None:
+            return
+        ch = ch.lower() or "1"
+        if ch == "q":
+            return
+        if ch == "d":
+            raw = ask("\n  Session number(s) to delete (e.g. 3 or 2,5): ") or ""
+            picked = []
+            for tok in raw.replace(",", " ").split():
+                try:
+                    picked.append(sessions[int(tok) - 1])
+                except (ValueError, IndexError):
+                    print(f"  Skipping invalid number: {tok}")
+            if picked:
+                for s in picked:
+                    print(f"    - {s['title']}")
+                if (ask("  Move to Trash? [y/N]: ") or "").lower() == "y":
+                    for s in picked:
+                        trash_session(s)
+                    print(f"  {GRN}✓ Moved {len(picked)} session(s) to Trash{R}")
+                else:
+                    print("  Cancelled.")
+            continue
+        if ch == "n":
+            run_claude(os.getcwd(), [])
+        elif ch == "r":
+            run_claude(os.getcwd(), ["--resume"])
+        elif ch == "p":
+            dirs = project_dirs()
+            print()
+            for i, d in enumerate(dirs, 1):
+                print(f"  {ACCB}{i:>2}{R}  {short(d)}")
+            k = ask("\n  Folder #: ")
+            try:
+                run_claude(dirs[int(k) - 1], [])
+            except (TypeError, ValueError, IndexError):
+                continue
+        else:
+            try:
+                s = sessions[int(ch) - 1]
+            except (ValueError, IndexError):
+                print("  Invalid choice.")
+                continue
+            run_claude(s["cwd"], ["--resume", s["id"]])
+        return
+
+
+def main():
+    if "--version" in sys.argv or "-v" in sys.argv:
+        print(f"{APP} {VERSION} by {BRAND}")
+        return
+    use_simple = ("--simple" in sys.argv or os.environ.get("CLAUDE_PICKER_SIMPLE")
+                  or not (sys.stdin.isatty() and sys.stdout.isatty()))
+    simple() if use_simple else interactive()
+
+
+if __name__ == "__main__":
+    main()

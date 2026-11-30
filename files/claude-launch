@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Opens a terminal window running Claude Code with the session picker.
+# Used by the desktop / app-menu shortcut. Detects whichever terminal is installed.
+RUN="bash -ic 'claude; exec bash'"
+cd "$HOME" || exit 1
+
+if command -v ptyxis >/dev/null;          then exec ptyxis --new-window -T "Claude Code" -x "$RUN"
+elif command -v gnome-terminal >/dev/null; then exec gnome-terminal --title="Claude Code" -- bash -ic 'claude; exec bash'
+elif command -v kgx >/dev/null;            then exec kgx -e "$RUN"
+elif command -v konsole >/dev/null;        then exec konsole -e bash -ic 'claude; exec bash'
+elif command -v xfce4-terminal >/dev/null; then exec xfce4-terminal --title="Claude Code" -x bash -ic 'claude; exec bash'
+elif command -v mate-terminal >/dev/null;  then exec mate-terminal -- bash -ic 'claude; exec bash'
+elif command -v tilix >/dev/null;          then exec tilix -e "$RUN"
+elif command -v kitty >/dev/null;          then exec kitty bash -ic 'claude; exec bash'
+elif command -v alacritty >/dev/null;      then exec alacritty -e bash -ic 'claude; exec bash'
+elif command -v x-terminal-emulator >/dev/null; then exec x-terminal-emulator -e bash -ic 'claude; exec bash'
+elif command -v xterm >/dev/null;          then exec xterm -e bash -ic 'claude; exec bash'
+else
+  notify-send "Claude Code" "No supported terminal emulator found." 2>/dev/null
+  exit 1
+fi
